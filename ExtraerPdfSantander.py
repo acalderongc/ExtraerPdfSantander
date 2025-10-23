@@ -1,4 +1,234 @@
-OCIDO")
+#!/usr/bin/env python3
+"""
+PDF Bank Statement Processor
+
+This script processes PDF bank statements, extracts key information,
+and renames files according to a specific format.
+
+Usage:
+    python pdf_processor.py [folder_path]
+
+If folder_path is not provided, the script processes PDFs in the current directory.
+"""
+
+import os
+import re
+import sys
+import logging
+import argparse
+from pathlib import Path
+from decimal import Decimal
+
+# Try to import different PDF parsing libraries, use whichever is available
+try:
+    import pdfplumber
+    USE_PDFPLUMBER = True
+    USE_PYPDF2 = False
+except ImportError:
+    USE_PDFPLUMBER = False
+    try:
+        import PyPDF2
+        USE_PYPDF2 = True
+    except ImportError:
+        USE_PYPDF2 = False
+
+# Configure logging
+logging.basicConfig(
+    level=logging.DEBUG,
+    format='%(asctime)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+# Define document type mapping
+DOCUMENT_TYPE_MAPPING = {
+    "EXTRACTO DE MOVIMIENTOS": "EXTRACTO",
+    "LIQUIDACIÓN DE CUENTA": "LIQUIDACION CUENTA",
+    "ADEUDO POR DOMICILIACIÓN": "DOMICILIACION",
+    "TRANSFERENCIAS RECIBIDAS": "TRANSF RECIBIDA",
+    "TRANSFERENCIAS EMITIDAS": "TRANSF EMITIDA",
+    "DOMICILIACIÓN DE TRIBUTOS": "TRIBUTOS",
+    "LIQUIDACIÓN DE COBRO ÁGIL": "LIQUIDACION COBRO AGIL",
+    "RECLAMACIÓN DE DOCUMENTOS DE COBRO ÁGIL": "RECLMACIÓN"
+}
+
+# Define date extraction patterns based on document type
+DATE_PATTERNS = {
+    "EXTRACTO DE MOVIMIENTOS": r"Fecha de envío:\s*(\d{2}[-/]\d{2}[-/]\d{4}|\d{4}[-/]\d{2}[-/]\d{2})",
+    "LIQUIDACIÓN DE CUENTA": r"Fecha operación:\s*(\d{2}[-/]\d{2}[-/]\d{4}|\d{4}[-/]\d{2}[-/]\d{2})",
+    "TRANSFERENCIAS RECIBIDAS": r"Fecha operación:\s*(\d{2}[-/]\d{2}[-/]\d{4}|\d{4}[-/]\d{2}[-/]\d{2})",
+    "TRANSFERENCIAS EMITIDAS": r"Fecha operación:\s*(\d{2}[-/]\d{2}[-/]\d{4}|\d{4}[-/]\d{2}[-/]\d{2})",
+    "ADEUDO POR DOMICILIACIÓN": r"Fecha valor:\s*(\d{2}[-/]\d{2}[-/]\d{4}|\d{4}[-/]\d{2}[-/]\d{2})",
+    "DOMICILIACIÓN DE TRIBUTOS": r"Fecha valor:\s*(\d{2}[-/]\d{2}[-/]\d{4}|\d{4}[-/]\d{2}[-/]\d{2})",
+    "LIQUIDACIÓN DE COBRO ÁGIL": r"Fecha valor:\s*(\d{2}[-/]\d{2}[-/]\d{4}|\d{4}[-/]\d{2}[-/]\d{2})",
+    "RECLAMACIÓN DE DOCUMENTOS DE COBRO ÁGIL": r"Fecha valor:\s*(\d{2}[-/]\d{2}[-/]\d{4}|\d{4}[-/]\d{2}[-/]\d{2})"
+}
+
+def extract_text_from_pdf_first_page(pdf_path):
+    """Extract text from the first page of a PDF file."""
+    text = ""
+    
+    if USE_PDFPLUMBER:
+        try:
+            with pdfplumber.open(pdf_path) as pdf:
+                if len(pdf.pages) > 0:
+                    page = pdf.pages[0]
+                    text = page.extract_text()
+        except Exception as e:
+            logger.error(f"Error extracting text from {pdf_path} using pdfplumber: {e}")
+    
+    elif USE_PYPDF2:
+        try:
+            with open(pdf_path, 'rb') as file:
+                reader = PyPDF2.PdfReader(file)
+                if len(reader.pages) > 0:
+                    text = reader.pages[0].extract_text()
+        except Exception as e:
+            logger.error(f"Error extracting text from {pdf_path} using PyPDF2: {e}")
+    
+    else:
+        logger.error("No PDF extraction library available. Please install pdfplumber or PyPDF2.")
+        sys.exit(1)
+    
+    return text
+
+def identify_document_type(text):
+    """Identify document type based on specific text markers."""
+    for key in DOCUMENT_TYPE_MAPPING.keys():
+        if key in text:
+            return key
+    return None
+
+def extract_amount(text):
+    """Extract monetary amount from text and determine if it's positive or negative."""
+    # Log the text for debugging
+    logger.debug(f"Extracting amount from text: {text[:200]}...")
+    
+    # Look for common amount patterns - Main patterns
+    amount_patterns = [
+        # Patrones con etiquetas explícitas
+        r'(?:Importe|Total|IMPORTE|TOTAL|Cantidad|CANTIDAD)[\s:]*([+-]?\s*\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?)\s*(?:EUR|€)',
+        r'(?:Importe|Total|IMPORTE|TOTAL|Cantidad|CANTIDAD)[^\d\n:]*:\s*([+-]?\s*\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?)\s*(?:EUR|€)',
+        
+        # Patrón para importes grandes con separador de miles
+        r'([+-]?\s*\d{1,3}(?:\.\d{3}){1,2}(?:,\d{1,2})?)\s*(?:EUR|€)',
+        
+        # Patrón genérico para cualquier número seguido de EUR o €
+        r'([+-]?\s*\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?)\s*(?:EUR|€)',
+        
+        # Patrones específicos para transferencias
+        r'(?:Importe ordenado|IMPORTE ORDENADO)[\s:]*([+-]?\s*\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?)\s*(?:EUR|€)',
+        r'(?:Importe recibido|IMPORTE RECIBIDO)[\s:]*([+-]?\s*\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?)\s*(?:EUR|€)',
+        
+        # Patrones más laxos para encontrar cualquier número que parezca un importe monetario
+        r'(?<=:)\s*([+-]?\s*\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?)\s*(?:EUR|€)',
+        r'(?<=\n)\s*([+-]?\s*\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?)\s*(?:EUR|€)'
+    ]
+    
+    # Intentar con todos los patrones
+    for pattern in amount_patterns:
+        matches = re.findall(pattern, text)
+        if matches:
+            # Ordenar los resultados por longitud, priorizar los números más largos (más dígitos)
+            matches.sort(key=lambda x: len(x.replace(' ', '')), reverse=True)
+            
+            for amount_str in matches:
+                # Limpiar e intentar convertir
+                clean_amount = amount_str.replace('.', '').replace(',', '.').replace(' ', '')
+                logger.debug(f"Encontrado posible importe: {amount_str} -> limpiado a: {clean_amount}")
+                
+                try:
+                    amount = Decimal(clean_amount)
+                    logger.info(f"Importe extraído: {amount}")
+                    return amount
+                except Exception as e:
+                    logger.debug(f"Error al procesar importe {clean_amount}: {e}")
+    
+    # Si llegamos aquí, no encontramos ningún importe válido
+    logger.warning("No se pudo encontrar un importe válido en el texto")
+    return None
+
+def extract_date(text, document_type):
+    """Extract date based on document type."""
+    if document_type not in DATE_PATTERNS:
+        return None
+    
+    pattern = DATE_PATTERNS[document_type]
+    match = re.search(pattern, text)
+    
+    if match:
+        date_str = match.group(1)
+        # Standardize the date format to YYYY-MM-DD
+        if re.match(r'\d{2}[-/]\d{2}[-/]\d{4}', date_str):
+            # Format: DD-MM-YYYY or DD/MM/YYYY
+            day, month, year = re.split('[-/]', date_str)
+            return f"{year}-{month}-{day}"
+        elif re.match(r'\d{4}[-/]\d{2}[-/]\d{2}', date_str):
+            # Format: YYYY-MM-DD or YYYY/MM/DD
+            return date_str.replace('/', '-')
+        return date_str
+    
+    # Try looking for other date formats if the primary pattern fails
+    general_date_pattern = r'(?:Fecha|fecha|Date|date)(?:[^:]*):?\s*(\d{2}[-/]\d{2}[-/]\d{4}|\d{4}[-/]\d{2}[-/]\d{2})'
+    match = re.search(general_date_pattern, text)
+    
+    if match:
+        date_str = match.group(1)
+        # Standardize the date format to YYYY-MM-DD
+        if re.match(r'\d{2}[-/]\d{2}[-/]\d{4}', date_str):
+            # Format: DD-MM-YYYY or DD/MM/YYYY
+            day, month, year = re.split('[-/]', date_str)
+            return f"{year}-{month}-{day}"
+        elif re.match(r'\d{4}[-/]\d{2}[-/]\d{2}', date_str):
+            # Format: YYYY-MM-DD or YYYY/MM/DD
+            return date_str.replace('/', '-')
+        return date_str
+    
+    return None
+
+def determine_transaction_type(document_type, amount):
+    """Determine transaction type based on document type and amount."""
+    if document_type == "EXTRACTO DE MOVIMIENTOS":
+        return "EXTRACTO"
+    
+    # Para transferencias emitidas siempre es PAGOS independientemente del signo del importe
+    if document_type == "TRANSFERENCIAS EMITIDAS":
+        return "PAGOS"
+    
+    if amount is None:
+        return "DESCONOCIDO"
+    
+    if amount >= 0:
+        return "INGRESOS"
+    else:
+        return "PAGOS"
+
+def format_amount(amount, transaction_type=None):
+    """Format amount to display in the filename."""
+    # Para extractos, no mostramos el importe
+    if transaction_type == "EXTRACTO":
+        return ""
+    
+    if amount is None:
+        return "IMPORTE_DESCONOCIDO"
+    
+    # Format with 2 decimal places and no thousand separator
+    return f"{amount:.2f}".replace('.', ',')
+
+def process_pdf_file(pdf_path):
+    """Process a PDF file and extract relevant information."""
+    logger.info(f"Processing file: {pdf_path}")
+    
+    pdf_text = extract_text_from_pdf_first_page(pdf_path)
+    if not pdf_text:
+        logger.error(f"Could not extract text from {pdf_path}")
+        return None
+    
+    document_type_raw = identify_document_type(pdf_text)
+    if not document_type_raw:
+        logger.warning(f"Could not identify document type for {pdf_path}")
+        return None
+    
+    document_type = DOCUMENT_TYPE_MAPPING.get(document_type_raw, "DESCONOCIDO")
     amount = extract_amount(pdf_text)
     date = extract_date(pdf_text, document_type_raw)
     transaction_type = determine_transaction_type(document_type_raw, amount)
